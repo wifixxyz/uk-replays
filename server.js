@@ -88,6 +88,8 @@ const json = (res, code, obj) => {
   res.end(b);
 };
 
+const { execFile } = require('child_process');
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
@@ -146,6 +148,28 @@ const server = http.createServer((req, res) => {
   // ═══ дальше только для своих ═══
   if (p.startsWith('/api/') || p.startsWith('/v/')) {
     if (!authed(req)) return json(res, 401, { error: 'нужен вход' });
+  }
+
+  if (p === '/api/update' && req.method === 'POST') {
+    execFile(
+      '/usr/bin/sudo',
+      ['/usr/bin/systemctl', 'start', '--no-block', 'uk-replays-update.service'],
+      { timeout: 5000 },
+      (err, stdout, stderr) => {
+        if (err) {
+          console.error('ошибка запуска обновления:', stderr || err.message);
+          return json(res, 500, {
+            error: 'не удалось запустить обновление',
+            detail: String(stderr || err.message).slice(0, 500)
+          });
+        }
+        json(res, 202, {
+          ok: true,
+          message: 'обновление запущено'
+        });
+      }
+    );
+    return;
   }
 
   if (p === '/api/list') {
@@ -243,6 +267,11 @@ button:hover{border-color:var(--signal)}
 .acts .del:hover{border-color:var(--danger);color:var(--danger)}
 .err{color:var(--danger);font-size:12px;min-height:16px}
 .empty{color:var(--dim);text-align:center;padding:40px}
+.toolbar{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.toolbar button{font-size:12px;padding:7px 11px}
+.update-status{font-size:12px;color:var(--dim)}
+.update-status.ok{color:#3fb950}
+.update-status.bad{color:var(--danger)}
 </style>
 <body>
 <div id="app"></div>
@@ -273,8 +302,42 @@ async function listView(){
   const d = await r.json();
   app.innerHTML = \`<h1>Повторы <span>\${d.items.length} шт · \${d.usedGb} / \${d.maxGb} ГБ ·
     <a href="#" id="out" style="color:var(--dim)">выйти</a></span></h1>
+    <div class="toolbar">
+      <button id="update">🔄 Обновить с GitHub</button>
+      <span id="update-status" class="update-status"></span>
+    </div>
     \${d.items.length ? '<div class="grid" id="g"></div>' : '<div class="empty">Пока пусто</div>'}\`;
   document.getElementById('out').onclick = async e => { e.preventDefault(); await fetch('/api/logout'); loginView(); };
+
+  document.getElementById('update').onclick = async () => {
+    const btn = document.getElementById('update');
+    const status = document.getElementById('update-status');
+
+    btn.disabled = true;
+    btn.textContent = '⏳ Проверяю GitHub…';
+    status.className = 'update-status';
+    status.textContent = '';
+
+    try {
+      const r = await fetch('/api/update', { method: 'POST' });
+      const d = await r.json();
+
+      if (!r.ok) {
+        throw new Error(d.detail || d.error || 'ошибка обновления');
+      }
+
+      status.className = 'update-status ok';
+      status.textContent = 'Обновление запущено. Страница перезагрузится.';
+      btn.textContent = '✅ Запущено';
+
+      setTimeout(() => location.reload(), 7000);
+    } catch (e) {
+      status.className = 'update-status bad';
+      status.textContent = e.message;
+      btn.disabled = false;
+      btn.textContent = '🔄 Повторить обновление';
+    }
+  };
   const g = document.getElementById('g'); if(!g) return;
   g.innerHTML = d.items.map(i => \`<div class="card">
       <video src="\${i.url}" controls preload="metadata"></video>
