@@ -26,7 +26,22 @@ if (!CFG.secret) CFG.secret = crypto.randomBytes(32).toString('hex');
 
 const FILES = path.join(CFG.dir, 'files');
 const INDEX = path.join(CFG.dir, 'index.json');
+const SETTINGS = path.join(CFG.dir, 'settings.json');
 fs.mkdirSync(FILES, { recursive: true });
+
+// Настройки из веб-морды лежат вместе с данными и не затираются обновлением приложения.
+function loadSettings () {
+  try {
+    const data = JSON.parse(fs.readFileSync(SETTINGS, 'utf8'));
+    if (Number.isFinite(data.maxGb) && data.maxGb >= 1 && data.maxGb <= 10000) CFG.maxGb = data.maxGb;
+  } catch (_) {}
+}
+function saveSettings () {
+  const tmp = SETTINGS + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify({ maxGb: CFG.maxGb }, null, 2));
+  fs.renameSync(tmp, SETTINGS);
+}
+loadSettings();
 
 // ——— индекс ———
 function load () { try { return JSON.parse(fs.readFileSync(INDEX, 'utf8')); } catch (_) { return []; } }
@@ -38,13 +53,16 @@ function prune () {
   const limit = CFG.maxGb * 1024 ** 3;
   let total = items.reduce((s, i) => s + (i.size || 0), 0);
   items.sort((a, b) => b.t - a.t);
+  let deleted = 0;
   while (total > limit && items.length > 1) {
     const old = items.pop();
     try { fs.unlinkSync(path.join(FILES, old.id + '.mp4')); } catch (_) {}
     total -= old.size || 0;
+    deleted++;
     console.log('вычистил старый повтор:', old.id);
   }
   save(items);
+  return deleted;
 }
 
 // ——— подписанные куки без библиотек ———
@@ -180,6 +198,33 @@ const server = http.createServer((req, res) => {
     });
   }
 
+  if (p === '/api/settings' && req.method === 'POST') {
+    let body = '';
+    req.on('data', c => {
+      body += c;
+      if (body.length > 1e4) req.destroy();
+    });
+    req.on('end', () => {
+      let maxGb;
+      try { maxGb = Number(JSON.parse(body).maxGb); } catch (_) {}
+      if (!Number.isFinite(maxGb) || maxGb < 1 || maxGb > 10000) {
+        return json(res, 400, { error: 'лимит должен быть от 1 до 10000 ГБ' });
+      }
+      CFG.maxGb = Math.round(maxGb * 100) / 100;
+      try {
+        saveSettings();
+        const deleted = prune();
+        const usedGb = +(items.reduce((s, i) => s + (i.size || 0), 0) / 1024 ** 3).toFixed(2);
+        console.log('лимит хранилища изменён:', CFG.maxGb, 'ГБ; удалено повторов:', deleted);
+        return json(res, 200, { ok: true, maxGb: CFG.maxGb, usedGb, deleted });
+      } catch (e) {
+        console.error('не удалось сохранить настройки:', e.message);
+        return json(res, 500, { error: 'не удалось сохранить настройки' });
+      }
+    });
+    return;
+  }
+
   if (p.startsWith('/api/del/') && req.method === 'DELETE') {
     const id = p.slice(9);
     const i = items.findIndex(x => x.id === id);
@@ -269,6 +314,8 @@ button:hover{border-color:var(--signal)}
 .empty{color:var(--dim);text-align:center;padding:40px}
 .toolbar{display:flex;align-items:center;gap:10px;margin-bottom:14px}
 .toolbar button{font-size:12px;padding:7px 11px}
+.storage{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);margin-left:auto}
+.storage input{width:90px;padding:7px 8px;font-size:12px}
 .update-status{font-size:12px;color:var(--dim)}
 .update-status.ok{color:#3fb950}
 .update-status.bad{color:var(--danger)}
@@ -305,9 +352,32 @@ async function listView(){
     <div class="toolbar">
       <button id="update">🔄 Обновить с GitHub</button>
       <span id="update-status" class="update-status"></span>
+      <label class="storage">Хранить до
+        <input id="max-gb" type="number" min="1" max="10000" step="1" value="\${d.maxGb}">
+        ГБ <button id="save-storage">Сохранить</button>
+      </label>
     </div>
     \${d.items.length ? '<div class="grid" id="g"></div>' : '<div class="empty">Пока пусто</div>'}\`;
   document.getElementById('out').onclick = async e => { e.preventDefault(); await fetch('/api/logout'); loginView(); };
+
+  document.getElementById('save-storage').onclick = async () => {
+    const input = document.getElementById('max-gb');
+    const btn = document.getElementById('save-storage');
+    const maxGb = Number(input.value);
+    if(!Number.isFinite(maxGb) || maxGb < 1 || maxGb > 10000){
+      alert('Укажи лимит от 1 до 10000 ГБ'); return;
+    }
+    if(maxGb < d.usedGb && !confirm('Новый лимит меньше занятого места. Старые повторы будут удалены сразу. Продолжить?')) return;
+    btn.disabled = true;
+    try{
+      const r = await fetch('/api/settings', { method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ maxGb }) });
+      const result = await r.json();
+      if(!r.ok) throw new Error(result.error || 'не удалось сохранить');
+      alert(result.deleted ? 'Лимит сохранён. Удалено старых повторов: ' + result.deleted : 'Лимит сохранён');
+      listView();
+    }catch(e){ alert(e.message); btn.disabled = false; }
+  };
 
   document.getElementById('update').onclick = async () => {
     const btn = document.getElementById('update');
